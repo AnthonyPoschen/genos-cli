@@ -211,7 +211,9 @@ func (c *Client) RequestDeviceCode(ctx context.Context, machineName string) (Dev
 }
 
 // PollDeviceToken calls POST /api/v1/auth/device/tokens until a token, a
-// terminal error, or deadline. sleep may be nil.
+// terminal error, or deadline. A transport error (dropped connection,
+// timeout, short read) waits out the current interval and tries again.
+// sleep may be nil.
 func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interval time.Duration, deadline time.Time, sleep func(time.Duration)) (string, error) {
 	if sleep == nil {
 		sleep = time.Sleep
@@ -219,24 +221,40 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interva
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
+	var lastTransport error
 	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if !time.Now().Before(deadline) {
+			if lastTransport != nil {
+				return "", lastTransport
+			}
 			return "", errors.New("device login expired")
 		}
 		token, pending, slow, err := c.pollDeviceOnce(ctx, deviceCode)
 		if err != nil {
-			return "", err
-		}
-		if token != "" {
-			return token, nil
-		}
-		if !pending {
-			return "", errors.New("device login failed")
-		}
-		if slow {
-			interval += 5 * time.Second
-			if interval > time.Minute {
-				interval = time.Minute
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			var terminal *devicePollError
+			if errors.As(err, &terminal) {
+				return "", err
+			}
+			lastTransport = err
+		} else {
+			lastTransport = nil
+			if token != "" {
+				return token, nil
+			}
+			if !pending {
+				return "", errors.New("device login failed")
+			}
+			if slow {
+				interval += 5 * time.Second
+				if interval > time.Minute {
+					interval = time.Minute
+				}
 			}
 		}
 		wait := interval
@@ -249,6 +267,16 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interva
 	}
 }
 
+// devicePollError is a terminal device-token response. Transport failures
+// stay plain errors so the poll loop can retry them until the deadline.
+type devicePollError struct {
+	message string
+}
+
+func (e *devicePollError) Error() string {
+	return e.message
+}
+
 func (c *Client) pollDeviceOnce(ctx context.Context, deviceCode string) (token string, pending bool, slow bool, err error) {
 	data, status, err := c.do(ctx, http.MethodPost, "/api/v1/auth/device/tokens", map[string]string{"deviceCode": deviceCode}, false)
 	if err != nil {
@@ -256,7 +284,7 @@ func (c *Client) pollDeviceOnce(ctx context.Context, deviceCode string) (token s
 	}
 	token, code, message, err := parsePoll(data)
 	if err != nil {
-		return "", false, false, err
+		return "", false, false, &devicePollError{message: err.Error()}
 	}
 	if token != "" && status >= 200 && status < 300 {
 		return token, false, false, nil
@@ -270,7 +298,7 @@ func (c *Client) pollDeviceOnce(ctx context.Context, deviceCode string) (token s
 		if message == "" {
 			message = code
 		}
-		return "", false, false, errors.New(message)
+		return "", false, false, &devicePollError{message: message}
 	}
 	if status == http.StatusTooManyRequests {
 		return "", true, true, nil
@@ -278,7 +306,7 @@ func (c *Client) pollDeviceOnce(ctx context.Context, deviceCode string) (token s
 	if message == "" {
 		message = fmt.Sprintf("device login failed with status %d", status)
 	}
-	return "", false, false, errors.New(message)
+	return "", false, false, &devicePollError{message: message}
 }
 
 // ApprovalURL is origin joined with the verification path from the API.
