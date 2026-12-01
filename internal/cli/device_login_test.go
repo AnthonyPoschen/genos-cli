@@ -63,6 +63,55 @@ func TestAuthLoginRetriesDroppedTokenPoll(t *testing.T) {
 	}
 }
 
+func TestAuthLoginRetriesGatewayPoll(t *testing.T) {
+	const accessToken = "login-access-token-abcdefghijklmnopqrstuvwxyz"
+	var polls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/auth/device/codes":
+			_, _ = io.WriteString(w, `{"deviceCode":"device-1","userCode":"ABCD-EFGH","verificationPath":"/device","expiresIn":120,"interval":5}`)
+		case "/api/v1/auth/device/tokens":
+			polls++
+			switch polls {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"code":"unavailable"}}`)
+			case 2:
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				_, _ = io.WriteString(w, `{"accessToken":"`+accessToken+`"}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	ring := &memoryKeyring{}
+	opts, stdout, stderr := testOptions(t.TempDir(), server.URL, "", ring)
+	var waits []time.Duration
+	opts.Sleep = func(d time.Duration) { waits = append(waits, d) }
+	if code := Run([]string{"auth", "login"}, opts); code != 0 {
+		t.Fatalf("exit %d stderr %s", code, stderr.String())
+	}
+	if ring.token != accessToken {
+		t.Fatal("token was not stored")
+	}
+	if strings.Contains(stdout.String(), accessToken) || strings.Contains(stderr.String(), accessToken) {
+		t.Fatal("access token was printed")
+	}
+	if strings.Count(stderr.String(), "server busy, retrying\n") != 1 {
+		t.Fatalf("stderr %q", stderr.String())
+	}
+	if strings.Contains(stdout.String(), "server busy") {
+		t.Fatalf("stdout %q", stdout.String())
+	}
+	if polls != 3 || len(waits) != 2 || waits[0] != 5*time.Second || waits[1] != 6*time.Second {
+		t.Fatalf("polls %d waits %v", polls, waits)
+	}
+}
+
 func TestAuthLoginStopsOnDeviceErrors(t *testing.T) {
 	t.Run("denied", func(t *testing.T) {
 		assertLoginStops(t, loginScript{
@@ -83,6 +132,13 @@ func TestAuthLoginStopsOnDeviceErrors(t *testing.T) {
 			codeStatus: http.StatusNotFound,
 			want:       "device login requires an upcoming Genos API; use genos auth token (PAT) instead",
 			polls:      0,
+		})
+	})
+	t.Run("http 500", func(t *testing.T) {
+		assertLoginStops(t, loginScript{
+			tokens: []tokenReply{{status: http.StatusInternalServerError, body: `{}`}},
+			want:   "device login failed with status 500",
+			polls:  1,
 		})
 	})
 	t.Run("expiresAt already passed", func(t *testing.T) {
@@ -144,6 +200,9 @@ func assertLoginStops(t *testing.T, script loginScript) {
 	code := Run([]string{"auth", "login"}, opts)
 	if code != 1 || ring.token != "" || !strings.Contains(stderr.String(), script.want) {
 		t.Fatalf("exit %d stored %t stderr %q", code, ring.token != "", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "server busy") {
+		t.Fatalf("stderr %q", stderr.String())
 	}
 	if polls != script.polls {
 		t.Fatalf("polls %d", polls)
