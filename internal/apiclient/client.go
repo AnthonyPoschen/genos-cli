@@ -28,6 +28,9 @@ type Client struct {
 	Origin string
 	Token  string
 	HTTP   *http.Client
+	// OnServerBusy runs at most once per PollDeviceToken when a 502, 503,
+	// or 504 response is retried. It is not called for other statuses.
+	OnServerBusy func()
 }
 
 // New returns a client for origin. token may be empty for device login.
@@ -213,7 +216,9 @@ func (c *Client) RequestDeviceCode(ctx context.Context, machineName string) (Dev
 // PollDeviceToken calls POST /api/v1/auth/device/tokens until a token, a
 // terminal error, or deadline. A transport error (dropped connection,
 // timeout, short read) waits out the current interval and tries again.
-// sleep may be nil.
+// HTTP 502, 503, and 504 do the same, with a one-fifth interval bump capped
+// so the wait stays at or under a minute, and surface as expiry at the
+// deadline. sleep may be nil.
 func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interval time.Duration, deadline time.Time, sleep func(time.Duration)) (string, error) {
 	if sleep == nil {
 		sleep = time.Sleep
@@ -222,6 +227,8 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interva
 		interval = 5 * time.Second
 	}
 	var lastTransport error
+	var gatewayExtra time.Duration
+	var notedBusy bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -233,6 +240,7 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interva
 			return "", errors.New("device login expired")
 		}
 		token, pending, slow, err := c.pollDeviceOnce(ctx, deviceCode)
+		gateway := false
 		if err != nil {
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -241,9 +249,23 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interva
 			if errors.As(err, &terminal) {
 				return "", err
 			}
-			lastTransport = err
+			var busy *gatewayPollError
+			if errors.As(err, &busy) {
+				gateway = true
+				lastTransport = nil
+				if !notedBusy {
+					notedBusy = true
+					if c.OnServerBusy != nil {
+						c.OnServerBusy()
+					}
+				}
+			} else {
+				lastTransport = err
+				gatewayExtra = 0
+			}
 		} else {
 			lastTransport = nil
+			gatewayExtra = 0
 			if token != "" {
 				return token, nil
 			}
@@ -257,7 +279,17 @@ func (c *Client) PollDeviceToken(ctx context.Context, deviceCode string, interva
 				}
 			}
 		}
-		wait := interval
+		wait := interval + gatewayExtra
+		if gateway {
+			step := interval / 5
+			if step < time.Millisecond {
+				step = time.Millisecond
+			}
+			gatewayExtra += step
+			if interval+gatewayExtra > time.Minute && interval < time.Minute {
+				gatewayExtra = time.Minute - interval
+			}
+		}
 		if remain := time.Until(deadline); wait > remain {
 			wait = remain
 		}
@@ -277,10 +309,22 @@ func (e *devicePollError) Error() string {
 	return e.message
 }
 
+// gatewayPollError is a transient 502, 503, or 504 from the device-token endpoint.
+type gatewayPollError struct {
+	status int
+}
+
+func (e *gatewayPollError) Error() string {
+	return fmt.Sprintf("device login failed with status %d", e.status)
+}
+
 func (c *Client) pollDeviceOnce(ctx context.Context, deviceCode string) (token string, pending bool, slow bool, err error) {
 	data, status, err := c.do(ctx, http.MethodPost, "/api/v1/auth/device/tokens", map[string]string{"deviceCode": deviceCode}, false)
 	if err != nil {
 		return "", false, false, err
+	}
+	if status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout {
+		return "", false, false, &gatewayPollError{status: status}
 	}
 	token, code, message, err := parsePoll(data)
 	if err != nil {

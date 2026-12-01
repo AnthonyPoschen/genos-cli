@@ -247,6 +247,126 @@ func TestPollDeviceTokenSlowDownAndTooManyRequests(t *testing.T) {
 	})
 }
 
+func TestPollDeviceTokenGatewayStatuses(t *testing.T) {
+	t.Run("503 then 502 then success", func(t *testing.T) {
+		const want = "token-after-gateway"
+		var polls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			polls++
+			w.Header().Set("Content-Type", "application/json")
+			switch polls {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":{"code":"unavailable"}}`)
+			case 2:
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, `bad gateway`)
+			default:
+				_, _ = io.WriteString(w, `{"accessToken":"`+want+`"}`)
+			}
+		}))
+		defer server.Close()
+
+		var waits []time.Duration
+		token, err := New(server.URL, "").PollDeviceToken(
+			context.Background(),
+			"device-1",
+			5*time.Second,
+			time.Now().Add(time.Minute),
+			func(d time.Duration) { waits = append(waits, d) },
+		)
+		if err != nil || token != want {
+			t.Fatalf("token %q err %v", token, err)
+		}
+		if polls != 3 {
+			t.Fatalf("polls %d", polls)
+		}
+		if len(waits) != 2 || waits[0] != 5*time.Second || waits[1] != 6*time.Second {
+			t.Fatalf("waits %v", waits)
+		}
+	})
+
+	t.Run("504 then success", func(t *testing.T) {
+		var polls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			polls++
+			if polls == 1 {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				return
+			}
+			_, _ = io.WriteString(w, `{"accessToken":"after-504"}`)
+		}))
+		defer server.Close()
+
+		token, err := New(server.URL, "").PollDeviceToken(
+			context.Background(),
+			"device-1",
+			5*time.Second,
+			time.Now().Add(time.Minute),
+			func(time.Duration) {},
+		)
+		if err != nil || token != "after-504" || polls != 2 {
+			t.Fatalf("token %q polls %d err %v", token, polls, err)
+		}
+	})
+
+	t.Run("503 until device code expiry", func(t *testing.T) {
+		var polls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			polls++
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+
+		const interval = 40 * time.Millisecond
+		var waits []time.Duration
+		_, err := New(server.URL, "").PollDeviceToken(
+			context.Background(),
+			"device-1",
+			interval,
+			time.Now().Add(120*time.Millisecond),
+			func(d time.Duration) {
+				if d <= 0 || d > 100*time.Millisecond {
+					t.Fatalf("wait %s", d)
+				}
+				waits = append(waits, d)
+				time.Sleep(d)
+			},
+		)
+		if err == nil || err.Error() != "device login expired" {
+			t.Fatalf("polls %d waits %v err %v", polls, waits, err)
+		}
+		if polls < 2 || len(waits) < 1 {
+			t.Fatalf("polls %d waits %v", polls, waits)
+		}
+	})
+
+	t.Run("500 stays terminal", func(t *testing.T) {
+		var polls int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			polls++
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{}`)
+		}))
+		defer server.Close()
+
+		var waits []time.Duration
+		token, err := New(server.URL, "").PollDeviceToken(
+			context.Background(),
+			"device-1",
+			time.Millisecond,
+			time.Now().Add(time.Minute),
+			func(d time.Duration) { waits = append(waits, d) },
+		)
+		if token != "" || err == nil || !strings.Contains(err.Error(), "device login failed with status 500") {
+			t.Fatalf("token %q err %v", token, err)
+		}
+		if polls != 1 || len(waits) != 0 {
+			t.Fatalf("polls %d waits %v", polls, waits)
+		}
+	})
+}
+
 func TestPollDeviceTokenContextCancel(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"accessToken":"should-not-return"}`)

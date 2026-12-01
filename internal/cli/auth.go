@@ -23,6 +23,9 @@ func (r *runner) login() int {
 		machine = "unknown"
 	}
 	client := apiclient.New(origin, "")
+	client.OnServerBusy = func() {
+		_, _ = fmt.Fprintln(r.err, "server busy, retrying")
+	}
 	ctx := context.Background()
 	code, err := client.RequestDeviceCode(ctx, machine)
 	if err != nil {
