@@ -39,9 +39,13 @@ The first match wins. A set `GENOS_TOKEN` is never written to disk.
 
 If `credentials.json` is group- or world-readable, genos refuses it until you `chmod 0600` it. `~/.config/genos/local.env` is never read.
 
-**Primary path today:** paste a personal access token (PAT) from your Genos account, then store it with `genos auth token` (reads the token from stdin; do not pass it as a flag). That writes the shared host store (keyring attribute `host`, or `credentials.json` when no keyring is available) so the Omarchy panel can reuse it.
+**Sign in with `genos auth login`.** That is the device-code flow. It sends no bearer token. It POSTs `{clientName, machineName, host}` to `/api/v1/auth/device/codes` (`clientName` is `genos-cli`, `machineName` is the hostname or `unknown`, `host` is the API origin). It prints `user code: …` and the approval URL, then opens that URL with `xdg-open`. The approval URL is the origin plus `verificationPath`. An absolute `verificationPath` is used only when it is the same origin. The access token is not put on the URL and is not printed.
 
-`genos auth login` (device-code flow) is implemented in this CLI but **requires an upcoming Genos API** (`POST /api/v1/auth/device/codes` and `…/tokens`). Until those routes ship on your deployment, use the PAT path.
+The CLI then polls `POST /api/v1/auth/device/tokens` with `{deviceCode}`. `authorization_pending` and `pending` keep polling. `slow_down` and HTTP 429 add 5 seconds to the interval, up to 1 minute. The interval starts at the API `interval` (seconds), or 5 seconds when that is missing or not positive. Polling stops at `expiresAt` when the code response includes it, otherwise after `expiresIn` seconds, otherwise after 15 minutes. `access_denied`, `expired`, and `expired_token` stop with that error. A successful body is `accessToken`, or `token` when `accessToken` is empty. The value is stored with the same host store as `genos auth token` (keyring first; `credentials.json` mode `0600` when the keyring write fails). There is no refresh token and no refresh call. When the stored bearer stops working, run `genos auth login` again or store a new PAT.
+
+If `POST /api/v1/auth/device/codes` returns 404, login exits with `device login requires an upcoming Genos API; use genos auth token (PAT) instead`. Approve and deny stay in the browser: this CLI does not call `GET /api/v1/auth/device/pending` or `POST …/approvals` / `…/denials`.
+
+**PAT path:** paste a personal access token, then `genos auth token` (stdin only; do not pass it as a flag). That writes the same host store (keyring attribute `host`, or `credentials.json` when no keyring is available). `GENOS_TOKEN` still wins for one process and is never written.
 
 `genos auth status` prints the origin, the source (`env`, `keyring`, or `file`), and the first 16 characters of the token.
 
@@ -115,7 +119,7 @@ genos schema <gameID>
 
 ### Auth
 
-`auth login`, `auth token` (stdin), `auth status`, `auth token-create`, `auth token-revoke --yes` — unchanged behavior. `auth tokens` prints a headered metadata table (ID, PREFIX, NAME, CLIENT, MACHINE, CREATED, LAST USED, EXPIRES, REVOKED). Dates are `YYYY-MM-DD`. A missing expiry is `never`; a future expiry is `in Nd`. The plaintext secret is never listed. Empty list prints `No tokens.`. `--json` prints `{"tokens":[…]}` from the API metadata (unchanged).
+`auth login` is the device-code flow described under Credentials. `auth token` reads a PAT from stdin. `auth status` reports origin, source, and prefix. `auth token-create` prints a new PAT secret once on stdout. `auth token-revoke --yes` revokes one id. `auth tokens` prints a headered metadata table (ID, PREFIX, NAME, CLIENT, MACHINE, CREATED, LAST USED, EXPIRES, REVOKED). Dates are `YYYY-MM-DD`. A missing expiry is `never`; a future expiry is `in Nd`. The plaintext secret is never listed. Empty list prints `No tokens.`. `--json` prints `{"tokens":[…]}` from the API metadata.
 
 Tables are the default for `auth tokens`, `me`, and `catalog` whether or not stdout is a TTY. That matches `server list` and the other list commands, which do not check `isatty`. `--json` is the machine-readable mode.
 
