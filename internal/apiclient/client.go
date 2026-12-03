@@ -40,12 +40,19 @@ func New(origin, token string) *Client {
 
 // Server is the customer server object returned by the API.
 type Server struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Game           Game     `json:"game"`
-	Status         string   `json:"status"`
-	NotableUpdates []string `json:"notableUpdates"`
-	Metrics        *Metrics `json:"metrics"`
+	ID             string       `json:"id"`
+	Name           string       `json:"name"`
+	Game           Game         `json:"game"`
+	Status         string       `json:"status"`
+	NotableUpdates []string     `json:"notableUpdates"`
+	Metrics        *Metrics     `json:"metrics"`
+	Access         ServerAccess `json:"access"`
+}
+
+type ServerAccess struct {
+	Role           string `json:"role"`
+	ManageProfiles bool   `json:"manageProfiles"`
+	OwnerEmail     string `json:"ownerEmail"`
 }
 
 // Game is the nested game summary.
